@@ -7,7 +7,7 @@
 | OpenWrt | 软件包 |
 | --- | --- |
 | 24.10.5 x86/64 | IPK |
-| 25.12.6 x86/64 | 签名 APK |
+| 25.12.6 x86/64 | 无签名 APK（默认），签名 APK |
 
 本版本以 Nikki 2026.10.10-r1 为测试基线。APK 已用 OpenWrt 25.12.6 SDK 验证签名。手机实际命中、关闭恢复以及 25.12.6 实机安装尚未完成验收。请先用一台设备小范围测试。
 
@@ -23,41 +23,26 @@ opkg install /tmp/luci-app-tgeek-nikki_0.1.8-1_all.ipk
 
 ### OpenWrt 25.12
 
-#### 方式一：导入公钥并验证签名
-
-```sh
-cd /tmp
-sha256sum -c TGEEK-Nikki-25-0.1.8.sha256 &&
-install -m 0644 tgeek-nikki-25.pub /etc/apk/keys/tgeek-nikki-25.pub &&
-apk add ./luci-app-tgeek-nikki-0.1.8-r1.apk
-```
-
-#### 方式二：不导入公钥，单次安装
-
-`--allow-untrusted` 允许本次安装未受信的签名包。先从本仓库下载 APK 和校验文件，再执行以下命令。SHA256 校验用于确认下载内容一致，签名验证请使用方式一。
+默认使用无签名 APK，无需导入公钥。SSH 登录路由器后执行：
 
 ```sh
 cd /tmp &&
-awk '$2 == "luci-app-tgeek-nikki-0.1.8-r1.apk" { print; found=1 } END { if (!found) exit 1 }' \
-    TGEEK-Nikki-25-0.1.8.sha256 > TGEEK-Nikki-25-apk.sha256 &&
-sha256sum -c TGEEK-Nikki-25-apk.sha256 &&
-apk add --allow-untrusted ./luci-app-tgeek-nikki-0.1.8-r1.apk
+base='https://raw.githubusercontent.com/yuanyunxing-crypto/tgeek-nikki-device-routing/main/release' &&
+wget -O luci-app-tgeek-nikki-0.1.8-r1-unsigned.apk "$base/luci-app-tgeek-nikki-0.1.8-r1-unsigned.apk" &&
+wget -O TGEEK-Nikki-25-0.1.8-unsigned.sha256 "$base/TGEEK-Nikki-25-0.1.8-unsigned.sha256" &&
+sha256sum -c TGEEK-Nikki-25-0.1.8-unsigned.sha256 &&
+apk add --allow-untrusted ./luci-app-tgeek-nikki-0.1.8-r1-unsigned.apk
 ```
 
-### GitHub 在线下载
+`--allow-untrusted` 仅用于本次安装。如果已安装 `0.1.8-r1`，可以继续使用。带签名的 APK、校验文件及公钥仍可从 `release/` 下载。
 
-可从仓库的 release 目录按目标版本在线下载。下载完成后运行上面的安装命令。
+### OpenWrt 24.10 在线下载
 
 ```sh
-cd /tmp
-base='https://raw.githubusercontent.com/yuanyunxing-crypto/tgeek-nikki-device-routing/main/release'
-# OpenWrt 24.10
-wget -O luci-app-tgeek-nikki_0.1.8-1_all.ipk "$base/luci-app-tgeek-nikki_0.1.8-1_all.ipk"
-# OpenWrt 25.12
-wget -O luci-app-tgeek-nikki-0.1.8-r1.apk "$base/luci-app-tgeek-nikki-0.1.8-r1.apk" &&
-wget -O TGEEK-Nikki-25-0.1.8.sha256 "$base/TGEEK-Nikki-25-0.1.8.sha256"
-# 仅方式一需要下载公钥
-wget -O tgeek-nikki-25.pub "$base/tgeek-nikki-25.pub"
+cd /tmp &&
+base='https://raw.githubusercontent.com/yuanyunxing-crypto/tgeek-nikki-device-routing/main/release' &&
+wget -O luci-app-tgeek-nikki_0.1.8-1_all.ipk "$base/luci-app-tgeek-nikki_0.1.8-1_all.ipk" &&
+opkg install ./luci-app-tgeek-nikki_0.1.8-1_all.ipk
 ```
 
 ## 使用与恢复

@@ -1,0 +1,229 @@
+#!/bin/sh
+
+runtime=/etc/nikki/run/config.yaml
+. /usr/share/libubox/jshn.sh
+
+bypass() {
+	[ "$(uci -q get nikki.proxy.bypass_china_mainland_ip)" = 1 ] ||
+	[ "$(uci -q get nikki.proxy.bypass_china_mainland_ip6)" = 1 ]
+}
+
+reply() {
+	json_init
+	json_add_boolean ok "$1"
+	json_add_string message "$2"
+	json_dump
+	exit 0
+}
+
+staged() {
+	uci -c "$work" -t "$work/delta" "$@"
+}
+
+add_rule() {
+	name="tgeekdev_${count}"
+	count=$((count + 1))
+	staged set "nikki.$name=rule" &&
+	staged set "nikki.$name.enabled=1" &&
+	staged set "nikki.$name.type=AND" &&
+	staged set "nikki.$name.matcher=$1" &&
+	staged set "nikki.$name.node=$2" &&
+	printf '%s\n' "AND,$1,$2" >> "$work/rules"
+}
+
+application_rules() {
+	yq -r '.rules[]' "$runtime" | awk -F, '
+		$1 ~ /^(RULE-SET|GEOSITE|DOMAIN|DOMAIN-SUFFIX|DOMAIN-KEYWORD)$/ &&
+		NF == 3 && $3 !~ /^(DIRECT|REJECT|REJECT-DROP|PASS|COMPATIBLE)$/ {
+			print
+		}
+	'
+}
+
+validate_target() {
+	case "$group" in ''|*,*) reply 0 '出口为空或含有规则分隔符。' ;; esac
+	printf '%s\n' "$groups" | grep -Fxq -- "$group" || reply 0 '指定节点或策略组已不存在。'
+}
+
+application_route() {
+	validate_target
+	case "$app" in
+		nikki:*)
+			target=${app#nikki:}
+			rules=$(application_rules | TGEEK_APP="$target" awk -F, '$3 == ENVIRON["TGEEK_APP"] {
+				printf "%s(%s,%s)", sep, $1, $2
+				sep = ","
+			}')
+			[ -n "$rules" ] || reply 0 '订阅中已找不到该应用对应的可匹配规则。'
+			case "$rules" in
+				*'),('*) domains="(OR,($rules))" ;;
+				*) domains="$rules" ;;
+			esac ;;
+		gemini) domains='(OR,((DOMAIN-SUFFIX,gemini.google.com),(DOMAIN-SUFFIX,ai.google.dev),(DOMAIN,generativelanguage.googleapis.com)))' ;;
+		youtube) domains='(OR,((DOMAIN-SUFFIX,youtube.com),(DOMAIN-SUFFIX,youtu.be),(DOMAIN-SUFFIX,googlevideo.com),(DOMAIN-SUFFIX,ytimg.com),(DOMAIN,youtubei.googleapis.com)))' ;;
+		*) reply 0 '请选择应用。' ;;
+	esac
+	add_rule "($match,$domains)" "$group"
+}
+
+case "$1:$2" in
+	list:) echo '{"info":{},"apply":{}}'; exit ;;
+	call:info)
+		json_init
+		if bypass; then json_add_boolean bypass 1; else json_add_boolean bypass 0; fi
+		json_add_array groups
+		if [ -r "$runtime" ]; then
+			groups=$(yq -r '(.["proxy-groups"] // []) + (.proxies // []) | .[] | .name' "$runtime" 2>/dev/null)
+			while IFS= read -r group; do
+				[ -z "$group" ] || json_add_string '' "$group"
+			done <<GROUPS
+$groups
+GROUPS
+		fi
+		json_close_array
+		json_add_array apps
+		if [ -r "$runtime" ]; then
+			apps=$(application_rules | cut -d, -f3 | sort -u)
+			while IFS= read -r app; do
+				[ -z "$app" ] || json_add_string '' "$app"
+			done <<APPS
+$apps
+APPS
+		fi
+		json_close_array
+		json_dump
+		exit ;;
+	call:apply) ;;
+	*) exit 1 ;;
+esac
+
+umask 077
+lock=/var/lock/tgeek-nikki-device
+mkdir "$lock" 2>/dev/null || reply 0 '另一项设备分流操作正在执行。'
+work=$(mktemp -d /etc/config/.tgeek-nikki.XXXXXX) || {
+	rmdir "$lock"
+	reply 0 '无法创建配置暂存目录。'
+}
+trap 'rm -rf "$work"; rmdir "$lock"' EXIT
+trap 'exit 1' HUP INT TERM
+mkdir "$work/delta" || reply 0 '无法暂存配置。'
+[ -z "$(uci changes nikki)" ] || reply 0 'Nikki 有尚未保存的更改，请先在 Nikki 页面处理。'
+cp -p /etc/config/nikki "$work/original" &&
+cp -p "$work/original" "$work/nikki" || reply 0 '无法读取 Nikki 设置。'
+enabled=$(uci -q get tgeek_nikki.main.enabled)
+previous=$(staged -q get nikki.tgeekdev_state.original_rule)
+if [ -n "$previous" ]; then
+	for section in $(staged show nikki | sed -n 's/^nikki\.\(tgeekdev_[0-9][0-9]*\)=rule$/\1/p'); do
+		staged delete "nikki.$section" || reply 0 '无法移除扩展规则。'
+	done
+	staged delete nikki.tgeekdev_state || reply 0 '无法清除扩展状态。'
+	if [ "$(staged -q get nikki.mixin.rule)" = 1 ]; then
+		case "$previous" in
+			unset) staged delete nikki.mixin.rule ;;
+			0|1) staged set "nikki.mixin.rule=$previous" ;;
+			*) reply 0 '扩展保存的原始状态无效。' ;;
+		esac || reply 0 '无法恢复追加规则开关。'
+	fi
+elif [ "$enabled" != 1 ]; then
+	reply 1 '设备分流已关闭。'
+fi
+
+if [ "$enabled" = 1 ]; then
+	[ -r "$runtime" ] && [ "$(yq -r '.mode' "$runtime")" = rule ] ||
+		reply 0 '请先让 Nikki 以规则模式运行。'
+	original_rule=$(staged -q get nikki.mixin.rule)
+	case "$original_rule" in
+		0|1) ;;
+		'') original_rule=unset ;;
+		*) reply 0 '当前 Nikki 追加规则开关格式不受支持。' ;;
+	esac
+	if [ "$original_rule" != 1 ]; then
+		for rule in $(staged show nikki | sed -n 's/^nikki\.\([^=]*\)=rule$/\1/p'); do
+			[ "$(staged -q get "nikki.$rule.enabled")" != 1 ] ||
+				reply 0 '现有追加规则处于总关闭状态。为避免意外启用，本次未应用。'
+		done
+	fi
+	if [ "$(staged -q get nikki.mixin.mixin_file_content)" = 1 ]; then
+		size=$(yq -r '.["nikki-rules"] | length' /etc/nikki/mixin.yaml) ||
+			reply 0 '无法检查 Nikki 混入规则。'
+		[ "$size" = 0 ] || reply 0 '混入文件已有追加规则。为保留现有行为，本次未应用。'
+	fi
+	staged set nikki.tgeekdev_state=tgeek_device_state &&
+	staged set "nikki.tgeekdev_state.original_rule=$original_rule" &&
+	staged set nikki.mixin.rule=1 || reply 0 '无法暂存追加规则配置。'
+	: > "$work/rules"
+	groups=$(yq -r '(.["proxy-groups"] // []) + (.proxies // []) | .[] | .name' "$runtime") ||
+		reply 0 '无法读取 Nikki 策略组。'
+	count=0
+	for kind in app multi split global; do
+		for section in $(uci show tgeek_nikki | sed -n 's/^tgeek_nikki\.\([^=]*\)=policy$/\1/p'); do
+			[ "$(uci -q get "tgeek_nikki.$section.mode")" = "$kind" ] || continue
+			sources=$(uci -q get "tgeek_nikki.$section.source")
+			group=$(uci -q get "tgeek_nikki.$section.group")
+			[ -n "$sources" ] || reply 0 '请至少添加一个来源地址。'
+			case "$sources" in *[!0-9a-fA-F.:/\ ]*) reply 0 '请填写有效的来源 IP 或 CIDR。' ;; esac
+			match=
+			address_count=0
+			for ip in $sources; do
+				case "$ip" in */*) ;; *:*) ip="$ip/128" ;; *) ip="$ip/32" ;; esac
+				match="${match:+$match,}(SRC-IP-CIDR,$ip)"
+				address_count=$((address_count + 1))
+			done
+			[ "$address_count" -gt 0 ] || reply 0 '请至少添加一个来源地址。'
+			if [ "$address_count" -gt 1 ]; then
+				match="(OR,($match))"
+			fi
+			case "$kind" in
+				multi)
+					options=$(uci show "tgeek_nikki.$section" | sed -n 's/^[^=]*\.\(route_[0-9a-f]*\)=.*/\1/p')
+					tab=$(printf '\t')
+					for option in $options; do
+						value=$(uci -q get "tgeek_nikki.$section.$option")
+						case "$value" in *"$tab"*) ;; *) continue ;; esac
+						app=${value%%"$tab"*}
+						group=${value#*"$tab"}
+						[ -z "$group" ] || application_route || reply 0 '无法生成应用规则。'
+					done ;;
+
+				app)
+					app=$(uci -q get "tgeek_nikki.$section.app")
+					application_route ;;
+				split)
+					validate_target
+					add_rule "($match,(NOT,((GEOSITE,cn))),(NOT,((GEOIP,CN))),(NOT,((GEOIP,private))),(NOT,((DOMAIN-SUFFIX,lan))),(NOT,((DOMAIN-SUFFIX,local))))" "$group" ;;
+				global)
+					validate_target
+					bypass && reply 0 '国内 IP 绕过已开启，严格全局不可用。'
+					add_rule "($match,(NOT,((GEOIP,private))),(NOT,((DOMAIN-SUFFIX,lan))),(NOT,((DOMAIN-SUFFIX,local))))" "$group" ;;
+			esac || reply 0 '无法生成设备规则。'
+		done
+	done
+	[ "$count" -gt 0 ] || reply 0 '请先添加设备规则。'
+	RULES_FILE="$work/rules" yq '.rules = ((load_str(strenv(RULES_FILE)) | split("\n") | map(select(. != ""))) + .rules)' "$runtime" > "$work/candidate.yaml" &&
+		mihomo -d /etc/nikki/run -f "$work/candidate.yaml" -t > "$work/test.log" 2>&1 ||
+		reply 0 'Mihomo 校验失败，当前配置未应用。'
+fi
+staged commit nikki || reply 0 '无法保存暂存配置。'
+if [ "$enabled" = 1 ]; then
+	[ "$(uci -c "$work" -t "$work/delta" -q get nikki.tgeekdev_0.type)" = AND ] &&
+	grep -Eq "^config rule .tgeekdev_0.$" "$work/nikki" ||
+		reply 0 '设备规则未写入暂存文件，已保留原有 Nikki 配置。'
+fi
+cmp -s "$work/original" /etc/config/nikki && [ -z "$(uci changes nikki)" ] ||
+	reply 0 'Nikki 设置已被其他操作修改，请重试。'
+mv -f "$work/nikki" /etc/config/nikki || reply 0 '无法提交设备规则。'
+if ! /etc/init.d/nikki reload >/dev/null 2>&1; then
+	mv -f "$work/original" /etc/config/nikki
+	/etc/init.d/nikki reload >/dev/null 2>&1
+	reply 0 'Nikki 重载返回失败，已尝试恢复原配置。'
+fi
+if [ "$enabled" = 1 ]; then
+	yq -r '.rules[]' "$runtime" > "$work/loaded.rules" ||
+		reply 0 '已请求重载，但无法读取运行规则。请检查 Nikki 日志。'
+	while IFS= read -r rule; do
+		grep -Fxq -- "$rule" "$work/loaded.rules" && continue
+		reply 0 '规则尚未进入运行配置。请查看 Nikki 日志或关闭扩展并应用。'
+	done < "$work/rules"
+	reply 1 '已在运行配置中找到设备规则。请新建连接并核对来源地址及出口。'
+fi
+reply 1 '扩展规则已移除，已请求 Nikki 重载。'

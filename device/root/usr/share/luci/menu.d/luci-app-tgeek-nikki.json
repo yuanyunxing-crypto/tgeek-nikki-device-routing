@@ -1,0 +1,8 @@
+{
+  "admin/services/nikki/device-routing": {
+    "title": "设备分流",
+    "order": 45,
+    "action": {"type": "view", "path": "nikki/device-routing"},
+    "depends": {"acl": ["luci-app-tgeek-nikki"]}
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "luci-app-tgeek-nikki": {
+    "description": "Manage TGEEK device routing",
+    "read": {"uci": ["tgeek_nikki"], "ubus": {"tgeek-nikki": ["info"]}},
+    "write": {"uci": ["tgeek_nikki"], "ubus": {"tgeek-nikki": ["apply"]}}
+  }
+}
